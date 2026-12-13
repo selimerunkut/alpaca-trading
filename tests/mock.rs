@@ -1,5 +1,10 @@
 //! End-to-end tests against local mock servers that speak Alpaca's wire format.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use alpaca_lite::*;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -154,6 +159,16 @@ async fn rest_end_to_end() {
     let second = reqs.recv().await.unwrap();
     assert!(second.contains("page_token=abc"), "{second}");
 
+    // resuming from a caller-supplied token must not restart at page one
+    let resume = BarsQuery {
+        page_token: Some("abc"),
+        ..q.clone()
+    };
+    let bars = c.stock_bars_all(&resume).await.unwrap();
+    assert_eq!(bars["AAPL"].len(), 1);
+    assert!(reqs.recv().await.unwrap().contains("page_token=abc"));
+    assert!(reqs.try_recv().is_err());
+
     let quotes = c.stock_latest_quotes("AAPL", None).await.unwrap();
     assert_eq!(quotes["AAPL"].ask_price, 201.5);
     assert!(
@@ -165,74 +180,141 @@ async fn rest_end_to_end() {
 }
 
 #[tokio::test]
-async fn market_stream_subscribe_and_reconnect() {
+async fn market_stream_restores_desired_subscriptions_after_closing_old_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
 
     let server = tokio::spawn(async move {
-        let mut seen = Vec::new();
-        for round in 0..2 {
-            let (sock, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(sock).await.unwrap();
-            ws.send(Ws::text(r#"[{"T":"success","msg":"connected"}]"#))
-                .await
-                .unwrap();
-            let auth = ws.next().await.unwrap().unwrap().into_text().unwrap();
-            assert_eq!(auth.as_str(), r#"{"action":"auth","key":"K","secret":"S"}"#);
-            ws.send(Ws::text(r#"[{"T":"success","msg":"authenticated"}]"#))
-                .await
-                .unwrap();
-            let sub = ws.next().await.unwrap().unwrap().into_text().unwrap();
-            seen.push(sub.to_string());
-            ws.send(Ws::text(r#"[{"T":"subscription","trades":["FAKEPACA"],"quotes":[],"bars":["FAKEPACA"],"statuses":[]}]"#)).await.unwrap();
-            ws.send(Ws::text(concat!(
-                r#"[{"T":"t","S":"FAKEPACA","i":1,"x":"V","p":10.5,"s":3,"c":["@"],"t":"2026-12-13T10:00:00Z","z":"C"},"#,
-                r#"{"T":"b","S":"FAKEPACA","o":1,"h":2,"l":0.5,"c":1.5,"v":205,"t":"2026-12-13T10:00:00Z","n":16,"vw":1.3},"#,
-                r#"{"T":"s","S":"FAKEPACA","sc":"H"}]"#
-            )))
-            .await
-            .unwrap();
-            if round == 0 {
-                ws.close(None).await.unwrap(); // simulate a drop
-            } else {
-                ws.next().await; // wait for client close
+        // Connection 1: never confirms the subscription and never closes.
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(sock).await.unwrap();
+        handshake(&mut ws).await;
+        let sub = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            sub.as_str(),
+            r#"{"action":"subscribe","trades":["FAKEPACA"],"bars":["FAKEPACA"]}"#
+        );
+        let unsub = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            unsub.as_str(),
+            r#"{"action":"unsubscribe","bars":["FAKEPACA"]}"#
+        );
+        ws.send(Ws::text(concat!(
+            r#"[{"T":"t","S":"FAKEPACA","i":1,"x":"V","p":10.5,"s":3,"c":["@"],"t":"2026-12-13T10:00:00Z","z":"C"},"#,
+            r#"{"T":"b","S":"FAKEPACA","o":1,"h":2,"l":0.5,"c":1.5,"v":205,"t":"2026-12-13T10:00:00Z","n":16,"vw":1.3},"#,
+            r#"{"T":"s","S":"FAKEPACA","sc":"H"}]"#
+        )))
+        .await
+        .unwrap();
+        let old_closed = Arc::new(AtomicBool::new(false));
+        let flag = old_closed.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(m)) = ws.next().await {
+                if m.is_close() {
+                    flag.store(true, Ordering::SeqCst);
+                }
             }
-        }
-        seen
+        });
+
+        // Connection 2: the old one must already be closed (one-connection limit).
+        let (sock, _) = listener.accept().await.unwrap();
+        assert!(old_closed.load(Ordering::SeqCst), "old socket still open");
+        let mut ws = accept_async(sock).await.unwrap();
+        handshake(&mut ws).await;
+        let resub = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        ws.send(Ws::text(
+            r#"[{"T":"subscription","trades":["FAKEPACA"],"quotes":[],"bars":[]}]"#,
+        ))
+        .await
+        .unwrap();
+        resub.to_string() // dropping `ws` now simulates a lost connection
     });
 
     let mut s = MarketStream::connect_with_keys(&url, "K", "S")
         .await
         .unwrap();
-    let ch = Channels {
-        trades: vec!["FAKEPACA".into()],
-        bars: vec!["FAKEPACA".into()],
+    let one = |v: &str| vec![v.to_string()];
+    s.subscribe(&Channels {
+        trades: one("FAKEPACA"),
+        bars: one("FAKEPACA"),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    s.unsubscribe(&Channels {
+        bars: one("FAKEPACA"),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let want = Channels {
+        trades: one("FAKEPACA"),
         ..Default::default()
     };
-    s.subscribe(&ch).await.unwrap();
+    assert_eq!(s.channels(), &want);
 
-    let first = s.next().await.unwrap();
-    assert!(matches!(&first[0], Message::Subscription(c) if *c == ch));
-    assert_eq!(s.channels(), &ch);
     let batch = s.next().await.unwrap();
     assert!(matches!(&batch[0], Message::Trade(t) if t.symbol == "FAKEPACA" && t.price == 10.5));
     assert!(matches!(&batch[1], Message::Bar(b) if b.volume == 205.0));
     assert!(matches!(&batch[2], Message::Other));
 
-    assert!(matches!(s.next().await, Err(Error::Closed)));
-    s.reconnect().await.unwrap(); // must re-auth and resubscribe by itself
-    s.next().await.unwrap();
-    assert_eq!(s.next().await.unwrap().len(), 3);
-    s.close().await.unwrap();
-
-    let seen = server.await.unwrap();
-    assert_eq!(seen[0], seen[1]);
+    // No confirmation ever arrived; reconnect must still restore what we asked for.
+    s.reconnect().await.unwrap();
+    assert!(matches!(&s.next().await.unwrap()[0], Message::Subscription(c) if *c == want));
     assert_eq!(
-        seen[0],
-        r#"{"action":"subscribe","trades":["FAKEPACA"],"bars":["FAKEPACA"]}"#
+        server.await.unwrap(),
+        r#"{"action":"subscribe","trades":["FAKEPACA"]}"#
     );
+    assert!(matches!(s.next().await, Err(Error::Closed | Error::Ws(_))));
 }
 
+async fn handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+    ws.send(Ws::text(r#"[{"T":"success","msg":"connected"}]"#))
+        .await
+        .unwrap();
+    let auth = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    assert_eq!(auth.as_str(), r#"{"action":"auth","key":"K","secret":"S"}"#);
+    ws.send(Ws::text(r#"[{"T":"success","msg":"authenticated"}]"#))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn trade_stream_fails_when_trade_updates_not_granted() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/stream", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(sock).await.unwrap();
+        ws.next().await.unwrap().unwrap(); // auth
+        ws.send(Ws::binary(
+            r#"{"stream":"authorization","data":{"status":"authorized","action":"authenticate"}}"#,
+        ))
+        .await
+        .unwrap();
+        ws.next().await.unwrap().unwrap(); // listen
+        ws.send(Ws::binary(
+            r#"{"stream":"listening","data":{"streams":[]}}"#,
+        ))
+        .await
+        .unwrap();
+        ws.next().await;
+    });
+    match TradeStream::connect_with_keys(&url, "K", "S").await {
+        Err(Error::Stream(m)) => assert_eq!(m, "trade_updates not granted"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn lenient_response_decoding() {
+    let acct: Account = serde_json::from_str(r#"{"id":"a","account_number":null,"status":"ACTIVE","currency":"USD","cash":"10","equity":"10","last_equity":"9","buying_power":"20","pattern_day_trader":null}"#).unwrap();
+    assert_eq!(acct.account_number, None);
+    assert!(!acct.pattern_day_trader);
+    let asset: Asset = serde_json::from_str(r#"{"id":"x","class":"us_equity","exchange":"NASDAQ","symbol":"AAPL","name":null,"status":"active","tradable":true,"borrow_status":"easy_to_borrow"}"#).unwrap();
+    assert_eq!(asset.borrow_status.as_deref(), Some("easy_to_borrow"));
+    assert_eq!(asset.name, "");
+}
 #[tokio::test]
 async fn trade_stream_binary_frames() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -273,5 +355,5 @@ async fn trade_stream_binary_frames() {
     assert_eq!(u.price.as_deref(), Some("105.8988475"));
     assert_eq!(u.order.symbol, "SOLUSD");
     assert_eq!(u.order.filled_qty, "1790.86");
-    s.close().await.unwrap();
+    s.close().await;
 }

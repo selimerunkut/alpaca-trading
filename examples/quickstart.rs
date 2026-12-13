@@ -73,5 +73,6 @@ async fn main() -> alpaca_lite::Result<()> {
             left -= 1;
         }
     }
-    md.close().await
+    md.close().await;
+    Ok(())
 }

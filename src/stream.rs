@@ -56,9 +56,31 @@ impl Channels {
             && self.updated_bars.is_empty()
             && self.daily_bars.is_empty()
     }
+
+    /// Adds (`add = true`) or removes the symbols of `change`.
+    fn apply(&mut self, change: &Channels, add: bool) {
+        let pairs = [
+            (&mut self.trades, &change.trades),
+            (&mut self.quotes, &change.quotes),
+            (&mut self.bars, &change.bars),
+            (&mut self.updated_bars, &change.updated_bars),
+            (&mut self.daily_bars, &change.daily_bars),
+        ];
+        for (mine, theirs) in pairs {
+            if add {
+                for s in theirs {
+                    if !mine.contains(s) {
+                        mine.push(s.clone());
+                    }
+                }
+            } else {
+                mine.retain(|s| !theirs.contains(s));
+            }
+        }
+    }
 }
 
-/// One market data message. Decoded in a single pass, straight from the frame.
+/// One market data message, decoded straight from the frame bytes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "T")]
 pub enum Message {
@@ -85,7 +107,8 @@ pub enum Message {
 }
 
 pub struct MarketStream {
-    ws: Ws,
+    /// `None` while disconnected (during `reconnect()`, or after it was cancelled).
+    ws: Option<Ws>,
     url: String,
     key: String,
     secret: String,
@@ -101,7 +124,7 @@ impl MarketStream {
 
     pub async fn connect_with_keys(url: &str, key: &str, secret: &str) -> Result<Self> {
         Ok(Self {
-            ws: Self::open(url, key, secret).await?,
+            ws: Some(Self::open(url, key, secret).await?),
             url: url.into(),
             key: key.into(),
             secret: secret.into(),
@@ -131,9 +154,11 @@ impl MarketStream {
     }
 
     /// Adds channels. The server confirms with a [`Message::Subscription`] in `next()`.
+    /// The change is remembered even if sending fails, so `reconnect()` restores it.
     pub async fn subscribe(&mut self, channels: &Channels) -> Result<()> {
+        self.channels.apply(channels, true);
         send_json(
-            &mut self.ws,
+            live(&mut self.ws)?,
             &Action {
                 action: "subscribe",
                 channels,
@@ -143,8 +168,9 @@ impl MarketStream {
     }
 
     pub async fn unsubscribe(&mut self, channels: &Channels) -> Result<()> {
+        self.channels.apply(channels, false);
         send_json(
-            &mut self.ws,
+            live(&mut self.ws)?,
             &Action {
                 action: "unsubscribe",
                 channels,
@@ -153,35 +179,43 @@ impl MarketStream {
         .await
     }
 
-    /// The subscription list last confirmed by the server.
+    /// What you asked for with `subscribe`/`unsubscribe`, restored on reconnect.
+    /// The server's view arrives as [`Message::Subscription`].
     pub fn channels(&self) -> &Channels {
         &self.channels
     }
 
     /// Next batch of messages (Alpaca packs several into one frame). Cancel-safe.
     pub async fn next(&mut self) -> Result<Vec<Message>> {
-        let frame = read_frame(&mut self.ws).await?;
-        let msgs: Vec<Message> = serde_json::from_slice(&frame)?;
-        for m in &msgs {
-            if let Message::Subscription(ch) = m {
-                self.channels = ch.clone();
-            }
-        }
-        Ok(msgs)
+        let frame = read_frame(live(&mut self.ws)?).await?;
+        Ok(serde_json::from_slice(&frame)?)
     }
 
-    /// Opens a fresh connection and restores the confirmed subscriptions.
+    /// Closes the old socket first (Alpaca often allows only one connection),
+    /// then connects, logs in and resubscribes to [`MarketStream::channels`].
     pub async fn reconnect(&mut self) -> Result<()> {
-        self.ws = Self::open(&self.url, &self.key, &self.secret).await?;
-        if !self.channels.is_empty() {
-            let channels = self.channels.clone();
-            self.subscribe(&channels).await?;
+        if let Some(ws) = self.ws.take() {
+            shutdown(ws).await;
         }
+        let mut ws = Self::open(&self.url, &self.key, &self.secret).await?;
+        if !self.channels.is_empty() {
+            send_json(
+                &mut ws,
+                &Action {
+                    action: "subscribe",
+                    channels: &self.channels,
+                },
+            )
+            .await?;
+        }
+        self.ws = Some(ws);
         Ok(())
     }
 
-    pub async fn close(mut self) -> Result<()> {
-        Ok(self.ws.close(None).await?)
+    pub async fn close(mut self) {
+        if let Some(ws) = self.ws.take() {
+            shutdown(ws).await;
+        }
     }
 }
 
@@ -222,14 +256,14 @@ enum TradeFrame {
     #[serde(rename = "authorization")]
     Authorization { status: String },
     #[serde(rename = "listening")]
-    Listening {},
+    Listening { streams: Vec<String> },
     #[serde(other)]
     Other,
 }
 
 /// Order and fill events for your account.
 pub struct TradeStream {
-    ws: Ws,
+    ws: Option<Ws>,
     url: String,
     key: String,
     secret: String,
@@ -245,7 +279,7 @@ impl TradeStream {
 
     pub async fn connect_with_keys(url: &str, key: &str, secret: &str) -> Result<Self> {
         Ok(Self {
-            ws: Self::open(url, key, secret).await?,
+            ws: Some(Self::open(url, key, secret).await?),
             url: url.into(),
             key: key.into(),
             secret: secret.into(),
@@ -288,10 +322,18 @@ impl TradeStream {
             };
             send_json(&mut ws, &listen).await?;
             loop {
-                if let TradeFrame::Listening {} =
-                    serde_json::from_slice(&read_frame(&mut ws).await?)?
-                {
-                    return Ok(ws);
+                match serde_json::from_slice(&read_frame(&mut ws).await?)? {
+                    // Alpaca leaves out streams you may not listen to.
+                    TradeFrame::Listening { streams }
+                        if streams.iter().any(|s| s == "trade_updates") =>
+                    {
+                        return Ok(ws);
+                    }
+                    TradeFrame::Listening { .. } => {
+                        return Err(Error::Stream("trade_updates not granted".into()));
+                    }
+                    TradeFrame::Authorization { status } => return Err(Error::Stream(status)),
+                    _ => {}
                 }
             }
         };
@@ -303,7 +345,7 @@ impl TradeStream {
     /// Next order event. Cancel-safe.
     pub async fn next(&mut self) -> Result<TradeUpdate> {
         loop {
-            match serde_json::from_slice(&read_frame(&mut self.ws).await?)? {
+            match serde_json::from_slice(&read_frame(live(&mut self.ws)?).await?)? {
                 TradeFrame::Update(u) => return Ok(u),
                 TradeFrame::Authorization { status } => return Err(Error::Stream(status)),
                 _ => {}
@@ -311,13 +353,19 @@ impl TradeStream {
         }
     }
 
+    /// Closes the old socket first, then connects and listens again.
     pub async fn reconnect(&mut self) -> Result<()> {
-        self.ws = Self::open(&self.url, &self.key, &self.secret).await?;
+        if let Some(ws) = self.ws.take() {
+            shutdown(ws).await;
+        }
+        self.ws = Some(Self::open(&self.url, &self.key, &self.secret).await?);
         Ok(())
     }
 
-    pub async fn close(mut self) -> Result<()> {
-        Ok(self.ws.close(None).await?)
+    pub async fn close(mut self) {
+        if let Some(ws) = self.ws.take() {
+            shutdown(ws).await;
+        }
     }
 }
 
@@ -340,6 +388,20 @@ struct Action<'a> {
 async fn send_json<T: Serialize>(ws: &mut Ws, msg: &T) -> Result<()> {
     let text = serde_json::to_string(msg)?;
     Ok(ws.send(WsMessage::text(text)).await?)
+}
+
+fn live(ws: &mut Option<Ws>) -> Result<&mut Ws> {
+    ws.as_mut().ok_or(Error::Closed)
+}
+
+/// Sends a close frame and waits briefly for the server to finish, so it frees
+/// the connection slot. Dropping the socket then closes TCP in any case.
+async fn shutdown(mut ws: Ws) {
+    let _ = timeout(Duration::from_secs(2), async {
+        let _ = ws.close(None).await;
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
 }
 
 /// Next data frame as bytes. Text and binary are both JSON here (the trade

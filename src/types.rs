@@ -4,6 +4,7 @@
 //! sends them, so no precision is lost. Parse them with the decimal type you like.
 //! Response enums (side, status, ...) are also `String`: Alpaca sometimes sends
 //! `""` or new values, and a strict enum would make the whole response fail.
+//! Missing or `null` fields in account/asset/order/position become defaults.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,14 +13,21 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Account {
+    #[serde(deserialize_with = "null_as_default")]
     pub id: String,
-    pub account_number: String,
+    pub account_number: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub status: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub currency: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub cash: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub equity: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub last_equity: String,
     pub portfolio_value: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub buying_power: String,
     pub daytrading_buying_power: Option<String>,
     pub regt_buying_power: Option<String>,
@@ -30,13 +38,13 @@ pub struct Account {
     pub maintenance_margin: Option<String>,
     pub multiplier: Option<String>,
     pub daytrade_count: Option<i64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub pattern_day_trader: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub trading_blocked: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub account_blocked: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub shorting_enabled: bool,
     pub created_at: Option<String>,
 }
@@ -52,29 +60,40 @@ pub struct Clock {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Asset {
+    #[serde(deserialize_with = "null_as_default")]
     pub id: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub class: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub exchange: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub symbol: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub name: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub status: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub tradable: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub marginable: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub shortable: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub easy_to_borrow: bool,
-    #[serde(default)]
+    /// Newer field, e.g. `easy_to_borrow`; may replace the bool above.
+    pub borrow_status: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub fractionable: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Order {
+    #[serde(deserialize_with = "null_as_default")]
     pub id: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub client_order_id: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub created_at: String,
     pub updated_at: Option<String>,
     pub submitted_at: Option<String>,
@@ -85,25 +104,34 @@ pub struct Order {
     pub replaced_at: Option<String>,
     pub replaced_by: Option<String>,
     pub replaces: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub asset_id: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub symbol: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub asset_class: String,
     pub notional: Option<String>,
     pub qty: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub filled_qty: String,
     pub filled_avg_price: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub order_class: String,
     #[serde(rename = "type")]
+    #[serde(deserialize_with = "null_as_default")]
     pub order_type: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub side: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub time_in_force: String,
     pub limit_price: Option<String>,
     pub stop_price: Option<String>,
     pub trail_price: Option<String>,
     pub trail_percent: Option<String>,
     pub hwm: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub status: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_as_default")]
     pub extended_hours: bool,
     pub legs: Option<Vec<Order>>,
 }
@@ -111,15 +139,23 @@ pub struct Order {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Position {
+    #[serde(deserialize_with = "null_as_default")]
     pub asset_id: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub symbol: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub exchange: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub asset_class: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub avg_entry_price: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub qty: String,
     pub qty_available: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub side: String,
     pub market_value: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub cost_basis: String,
     pub unrealized_pl: Option<String>,
     pub unrealized_plpc: Option<String>,

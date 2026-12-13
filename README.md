@@ -52,10 +52,17 @@ loop {
         Ok(batch) => for m in batch {
             if let Message::Trade(t) = m { println!("{} {}", t.symbol, t.price) }
         },
-        Err(_) => md.reconnect().await?, // logs in again, restores subscriptions
+        Err(_) => md.reconnect().await?, // closes the old socket, logs in, resubscribes
     }
 }
 ```
+
+`reconnect()` closes the old socket before opening a new one, because Alpaca
+often allows only one stream connection per account. It then resubscribes to
+everything you asked for with `subscribe` and `unsubscribe`, even changes the
+server never confirmed. `TradeStream::connect` returns an error if Alpaca
+doesn't grant `trade_updates`, so you won't sit on a stream that never sends
+fills.
 
 `next()` is cancel-safe, so it works inside `tokio::select!` and
 `tokio::time::timeout`. Use a timeout if you want to notice a silent
@@ -66,14 +73,16 @@ fills, cancels and other order events.
 
 - **One client, one connection pool.** `Client` is cheap to clone (two `Arc`s).
   The auth headers are built once, not on every request.
-- **Decoding in one step.** Responses go from bytes straight into your types.
-  There's no `String` copy and no `serde_json::Value` step. Stream frames are
-  decoded the same way, into a tagged enum.
+- **Decoding straight from bytes.** REST responses go from bytes straight into
+  your types, with no `String` copy and no `serde_json::Value` step. Stream
+  frames are decoded straight into a tagged enum. serde buffers each message
+  briefly to read its `T` tag first, which still costs far less than parsing to
+  `Value` and cloning it.
 - **Exact numbers.** Trading API prices and quantities stay `String`, exactly as
   Alpaca sends them, so nothing gets rounded. Parse them with whatever decimal
   type you like. Market data uses `f64`.
 - **Lenient responses.** Response fields such as `side` and `status` are
-  strings, and missing fields fall back to defaults. Alpaca sometimes sends `""`
+  strings, and missing or `null` fields fall back to defaults. Alpaca sometimes sends `""`
   or new values, and a strict enum would make the whole response fail.
 - **Small dependency tree.** tokio, reqwest (rustls, gzip, HTTP/2),
   tokio-tungstenite, serde and thiserror. No chrono, uuid or url crates.

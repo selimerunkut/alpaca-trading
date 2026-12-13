@@ -237,7 +237,7 @@ impl Client {
 
     async fn all_pages(&self, path: &str, q: &BarsQuery<'_>) -> Result<HashMap<String, Vec<Bar>>> {
         let mut out: HashMap<String, Vec<Bar>> = HashMap::new();
-        let mut token: Option<String> = None;
+        let mut token: Option<String> = q.page_token.map(str::to_owned);
         loop {
             let q = BarsQuery {
                 page_token: token.as_deref(),
